@@ -76,6 +76,7 @@ class BorhIslandController(QObject):
     ocr_finished = pyqtSignal(str)
     stt_finished = pyqtSignal(str, str)  # (text, error)
     shot_translated = pyqtSignal(str, str)  # (source_text, translated_text)
+    brightness_monitors_ready = pyqtSignal(list)
 
     def __init__(self, initial_expand: bool = False, initial_tab: int = 0) -> None:
         super().__init__()
@@ -118,7 +119,7 @@ class BorhIslandController(QObject):
         self._preview_snapshot: dict | None = None
 
         # Windows (imported dynamically so HotReloadManager can reload them cleanly)
-        from borh_island.ui.blue_light import BlueLightFilterOverlay
+        from borh_island.ui.blue_light import BlueLightFilterOverlay, ScreenDimmerManager
         from borh_island.ui.command_bar import CommandBarWindow
         from borh_island.ui.expanded_panel import ExpandedPanel
         from borh_island.ui.island_window import IslandWindow
@@ -129,6 +130,15 @@ class BorhIslandController(QObject):
         self.blue_filter_overlay = BlueLightFilterOverlay()
         self.blue_filter_overlay.set_exclude_capture(cfg.exclude_from_capture)
         self.blue_filter_overlay.set_enabled(False)
+        self.screen_dimmer = ScreenDimmerManager()
+        self._hw_bright_target: int | None = None
+        self._hw_bright_lock = threading.Lock()
+        self._hw_bright_busy = False
+        self._bright_save_timer = QTimer(self)
+        self._bright_save_timer.setSingleShot(True)
+        self._bright_save_timer.setInterval(450)
+        self._bright_save_timer.timeout.connect(self.config_mgr.save)
+        self.brightness_monitors_ready.connect(self._on_brightness_monitors_ready)
         self.live_cards = LiveCardManager(pal)
         self.live_cards.set_glass_mode(str(getattr(cfg, "glass_mode", "liquid") or "liquid").lower())
         self.live_cards.set_exclude_capture(cfg.exclude_from_capture)
@@ -203,6 +213,7 @@ class BorhIslandController(QObject):
         self._sync_discord_presence()
 
         self.island.show()
+        self._init_display_brightness()
         if initial_expand:
             self.island.set_expanded(True)
             self.panel.switch_tab(initial_tab)
@@ -250,7 +261,9 @@ class BorhIslandController(QObject):
         panel.home_tab.power_requested.connect(self._on_home_power_requested)
         panel.home_tab.discord_action.connect(self._on_discord_action)
         panel.home_tab.dnd_requested.connect(self._on_dnd_requested)
+        panel.home_tab.brightness_changed.connect(self.set_display_brightness)
         panel.home_tab.update_dnd_status(getattr(self.config_mgr.config, "dnd_until_ts", 0.0))
+        panel.home_tab.set_brightness_ui(int(getattr(self.config_mgr.config, "brightness_level", 100)))
         panel.home_tab.update_discord_voice(
             self.discord_service._in_voice,
             self.discord_service._muted,
@@ -270,6 +283,7 @@ class BorhIslandController(QObject):
         panel.weather_tab.atmosphere_changed.connect(self._on_atmosphere_changed)
         panel.controls_tab.theme_toggled.connect(self._apply_config_live)
         panel.controls_tab.blue_filter_toggled.connect(self._on_blue_filter_toggled)
+        panel.controls_tab.brightness_changed.connect(self.set_display_brightness)
         panel.controls_tab.atmosphere_changed.connect(self._on_atmosphere_changed)
         panel.controls_tab.color_previewed.connect(self.island.preview_accent_color)
         panel.controls_tab.config_applied.connect(self._apply_config_live)
@@ -1420,6 +1434,82 @@ class BorhIslandController(QObject):
         self.island.character.set_character(eff)
         self.island.character.update()
 
+    def _init_display_brightness(self) -> None:
+        saved = max(12, min(100, int(getattr(self.config_mgr.config, "brightness_level", 100))))
+        if saved != int(getattr(self.config_mgr.config, "brightness_level", 100)):
+            self.config_mgr.config.brightness_level = saved
+
+        def _probe_mons() -> None:
+            mons = self.bridge.get_brightness_monitors()
+            try:
+                self.brightness_monitors_ready.emit(mons)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_probe_mons, daemon=True).start()
+
+    def _on_brightness_monitors_ready(self, mons: list) -> None:
+        self.screen_dimmer.set_monitor_capabilities(mons)
+        saved = max(12, min(100, int(getattr(self.config_mgr.config, "brightness_level", 100))))
+        if saved < 100:
+            self.set_display_brightness(saved, save_cfg=False)
+        else:
+            # Sync initial UI slider to current hardware level if user hasn't customized below 100%
+            for m in (mons or []):
+                cur_hw = int(m.get("cur", -1))
+                if m.get("ddc") and 0 <= cur_hw < 100:
+                    ui_lvl = self.screen_dimmer.ui_level_from_hardware(cur_hw)
+                    self.config_mgr.config.brightness_level = ui_lvl
+                    if hasattr(self, "panel"):
+                        self.panel.home_tab.set_brightness_ui(ui_lvl)
+                        self.panel.controls_tab.set_brightness_ui(ui_lvl)
+                    self.screen_dimmer.set_level(ui_lvl)
+                    self._raise_island_above_dimmer()
+                    break
+
+    def _raise_island_above_dimmer(self) -> None:
+        if hasattr(self, "island") and self.island is not None and self.island.isVisible():
+            self.island.raise_()
+        if hasattr(self, "live_cards") and self.live_cards is not None and self.live_cards.isVisible():
+            self.live_cards.raise_()
+        if hasattr(self, "command_bar") and self.command_bar is not None and self.command_bar.isVisible():
+            self.command_bar.raise_()
+
+    def set_display_brightness(self, level: int, *, save_cfg: bool = True) -> None:
+        clamped = max(0, min(100, int(level)))
+        self.config_mgr.config.brightness_level = clamped
+        if save_cfg:
+            self._bright_save_timer.start()
+        hw_level = self.screen_dimmer.set_level(clamped)
+        self._raise_island_above_dimmer()
+        if hasattr(self, "panel"):
+            self.panel.home_tab.set_brightness_ui(clamped)
+            self.panel.controls_tab.set_brightness_ui(clamped)
+        self._enqueue_hw_brightness(hw_level)
+
+    def _enqueue_hw_brightness(self, hw_level: int) -> None:
+        with self._hw_bright_lock:
+            self._hw_bright_target = max(0, min(100, int(hw_level)))
+            if self._hw_bright_busy:
+                return
+            self._hw_bright_busy = True
+
+        def _worker() -> None:
+            last_sent = -1
+            while True:
+                with self._hw_bright_lock:
+                    target = self._hw_bright_target
+                    if target is None or target == last_sent:
+                        self._hw_bright_busy = False
+                        return
+                try:
+                    self.bridge.set_brightness(target)
+                except Exception:
+                    pass
+                last_sent = target
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _on_blue_filter_toggled(self, enabled: bool) -> None:
         if hasattr(self, "blue_filter_overlay"):
             self.blue_filter_overlay.set_enabled(False)
@@ -1591,6 +1681,8 @@ class BorhIslandController(QObject):
             self.island._watch_timer.stop()
         if hasattr(self, "_topmost_timer"):
             self._topmost_timer.stop()
+        if hasattr(self, "screen_dimmer") and self.screen_dimmer is not None:
+            self.screen_dimmer.close()
         for w in (getattr(self, "panel", None), getattr(self, "island", None), getattr(self, "command_bar", None), getattr(self, "live_cards", None), getattr(self, "blue_filter_overlay", None)):
             if w is not None:
                 try:

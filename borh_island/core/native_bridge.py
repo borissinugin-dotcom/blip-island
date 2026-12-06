@@ -235,6 +235,13 @@ class NativeBridge:
         except Exception:
             return -1
 
+    def get_brightness_monitors(self) -> list[dict]:
+        try:
+            data = json.loads(self._run("brightness-monitors"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
     def set_brightness(self, level: int) -> None:
         self._run("brightness-set", str(max(0, min(100, int(level)))))
 

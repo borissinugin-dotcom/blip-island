@@ -199,6 +199,7 @@ class AppConfig:
     click_through: bool = False
     exclude_from_capture: bool = False
     blue_light_filter: bool = False
+    brightness_level: int = 100
     pill_mode: str = "track"  # compact | track | miniplayer
     liquid_drop: bool = True
     glass_mode: str = "frost"  # off | frost

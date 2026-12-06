@@ -71,6 +71,7 @@ class ControlsTab(QWidget):
     profile_applied = pyqtSignal(str, int)
     theme_toggled = pyqtSignal()
     blue_filter_toggled = pyqtSignal(bool)
+    brightness_changed = pyqtSignal(int)
     settings_requested = pyqtSignal()
     atmosphere_changed = pyqtSignal()
     color_previewed = pyqtSignal(str)
@@ -289,15 +290,20 @@ class ControlsTab(QWidget):
         mv.addLayout(ms_row)
 
         br_row = QHBoxLayout()
-        self.bright_hdr_ico = QLabel()
-        self.bright_hdr_ico.setFixedSize(16, 16)
+        self._saved_bright_before_min = 100
+        self.bright_btn = QPushButton("")
+        self.bright_btn.setFixedSize(28, 24)
+        self.bright_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bright_btn.setToolTip("Нажмите: мин. яркость 0% ↔ вернуть яркость (оба монитора)")
+        self.bright_btn.clicked.connect(self._toggle_min_brightness)
         self.bright_slider = QSlider(Qt.Orientation.Horizontal)
         self.bright_slider.setRange(0, 100)
+        self.bright_slider.setValue(int(getattr(self.config_mgr.config, "brightness_level", 100)))
         self.bright_slider.valueChanged.connect(self._on_brightness_changed)
-        self.bright_lbl = QLabel()
+        self.bright_lbl = QLabel(f"{self.bright_slider.value()}%")
         self.bright_lbl.setMinimumWidth(42)
         self.bright_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        br_row.addWidget(self.bright_hdr_ico)
+        br_row.addWidget(self.bright_btn)
         br_row.addWidget(self.bright_slider, 1)
         br_row.addWidget(self.bright_lbl)
         mv.addLayout(br_row)
@@ -1654,7 +1660,8 @@ class ControlsTab(QWidget):
         if self._last_devs:
             self._on_devices_loaded(self._last_devs, self._last_ov, self._last_mv, self._last_br)
         else:
-            self.bright_lbl.setText(tr("brightness_na"))
+            cur_b = int(getattr(self.config_mgr.config, "brightness_level", 100))
+            self.bright_lbl.setText(f"{cur_b}%")
             self.privacy_lbl.setText(tr("privacy_fmt", mic=tr("mic_idle"), cam=tr("cam_idle")))
             self.wifi_lbl.setText(f"{tr('wifi')}: ...")
             self.vpn_lbl.setText(f"{tr('vpn')}: Off")
@@ -1669,7 +1676,7 @@ class ControlsTab(QWidget):
         self.out_hdr_ico.setPixmap(get_pixmap("volume", size=15, color=fg, accent=acc))
         self.mixer_hdr_ico.setPixmap(get_pixmap("mixer", size=15, color=fg, accent=acc))
         self.mic_hdr_ico.setPixmap(get_pixmap("mic", size=15, color=fg, accent=acc))
-        self.bright_hdr_ico.setPixmap(get_pixmap("sun", size=15, color=fg, accent=acc))
+        self.bright_btn.setIcon(get_icon("sun", size=15, color=fg, accent="#FBBF24"))
         self.privacy_ico.setPixmap(get_pixmap("camera", size=14, color=fg, accent=acc))
         self.vpn_ico.setPixmap(get_pixmap("shield", size=14, color=fg, accent=acc))
 
@@ -2036,15 +2043,16 @@ class ControlsTab(QWidget):
         self.mic_mute_btn.setIcon(get_icon("mic_mute" if mmute else "mic", size=15, color=self._icon_fg, accent=self._accent_hex))
         self.mic_pct_lbl.setText(tr("mute_short") if mmute else f"{mvol}%")
 
-        if br >= 0:
-            self.bright_slider.setEnabled(True)
-            self.bright_slider.blockSignals(True)
-            self.bright_slider.setValue(br)
-            self.bright_slider.blockSignals(False)
-            self.bright_lbl.setText(f"{br}%")
+        cfg_br = int(getattr(self.config_mgr.config, "brightness_level", -1))
+        if 0 <= cfg_br <= 100:
+            eff_br = cfg_br
+        elif br >= 0:
+            from ..blue_light import ScreenDimmerManager
+
+            eff_br = ScreenDimmerManager.ui_level_from_hardware(br)
         else:
-            self.bright_slider.setEnabled(False)
-            self.bright_lbl.setText(tr("brightness_na"))
+            eff_br = 100
+        self.set_brightness_ui(eff_br)
 
     def set_output_volume_ui(self, vol: int, muted: bool) -> None:
         self.out_slider.blockSignals(True)
@@ -2088,9 +2096,32 @@ class ControlsTab(QWidget):
         self.mic_pct_lbl.setText(tr("mute_short") if checked else f"{self.mic_slider.value()}%")
         threading.Thread(target=lambda: self.bridge.set_mute(checked, "capture", dev), daemon=True).start()
 
+    def set_brightness_ui(self, val: int) -> None:
+        clamped = max(0, min(100, int(val)))
+        if clamped >= 15:
+            self._saved_bright_before_min = clamped
+        self.bright_slider.setEnabled(True)
+        self.bright_slider.blockSignals(True)
+        self.bright_slider.setValue(clamped)
+        self.bright_slider.blockSignals(False)
+        self.bright_lbl.setText(f"{clamped}%")
+
+    def _toggle_min_brightness(self) -> None:
+        cur = self.bright_slider.value()
+        if cur > 0:
+            if cur >= 15:
+                self._saved_bright_before_min = cur
+            target = 0
+        else:
+            target = max(35, int(self._saved_bright_before_min or 100))
+        self.bright_slider.setValue(target)
+
     def _on_brightness_changed(self, val: int) -> None:
-        self.bright_lbl.setText(f"{val}%")
-        threading.Thread(target=lambda: self.bridge.set_brightness(val), daemon=True).start()
+        clamped = max(0, min(100, int(val)))
+        if clamped >= 15:
+            self._saved_bright_before_min = clamped
+        self.bright_lbl.setText(f"{clamped}%")
+        self.brightness_changed.emit(clamped)
 
     def update_system_state(self, snap: SystemStatsSnapshot) -> None:
         self._last_snap = snap

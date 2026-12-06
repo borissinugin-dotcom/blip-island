@@ -1395,6 +1395,7 @@ class _AtollControlHub(QFrame):
     power_requested = pyqtSignal(str)
     discord_action = pyqtSignal(str)
     dnd_requested = pyqtSignal(int)
+    brightness_changed = pyqtSignal(int)
     wifi_scan_ready = pyqtSignal(list)
     bt_scan_ready = pyqtSignal(list)
 
@@ -1521,6 +1522,36 @@ class _AtollControlHub(QFrame):
 
         self.inline_subpanel.hide()
         root.addWidget(self.inline_subpanel)
+
+        # Row 1.5: Dual-Monitor Brightness Bar (one-click Min 0% ↔ Restore button + 0..100% ultra-low slider)
+        self._saved_bright_before_min = 100
+        bright_card = QFrame()
+        bright_card.setObjectName("Card")
+        bright_card.setStyleSheet("QFrame#Card { border-radius: 11px; }")
+        bc_lay = QHBoxLayout(bright_card)
+        bc_lay.setContentsMargins(7, 4, 9, 4)
+        bc_lay.setSpacing(7)
+        self.bright_btn = QPushButton("")
+        self.bright_btn.setFixedSize(26, 24)
+        self.bright_btn.setIcon(get_icon("sun", size=14, color="#FDE68A", accent="#F59E0B"))
+        self.bright_btn.setIconSize(QSize(14, 14))
+        self.bright_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bright_btn.setToolTip("Яркость обоих мониторов: нажмите для мин. яркости (0%) / возврата")
+        self.bright_btn.setStyleSheet("QPushButton { border-radius: 8px; padding: 0px; }")
+        self.bright_btn.clicked.connect(self._toggle_min_brightness)
+        self.bright_slider = QSlider(Qt.Orientation.Horizontal)
+        self.bright_slider.setRange(0, 100)
+        self.bright_slider.setValue(100)
+        self.bright_slider.setToolTip("Яркость обоих мониторов (0% — ультра-низкая ночная яркость)")
+        self.bright_slider.valueChanged.connect(self._on_hub_brightness_changed)
+        self.bright_pct_lbl = QLabel("100%")
+        self.bright_pct_lbl.setFixedWidth(36)
+        self.bright_pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.bright_pct_lbl.setStyleSheet("color: #E2E8F0; font-size: 10px; font-weight: 700; background: transparent;")
+        bc_lay.addWidget(self.bright_btn)
+        bc_lay.addWidget(self.bright_slider, 1)
+        bc_lay.addWidget(self.bright_pct_lbl)
+        root.addWidget(bright_card)
 
         # Row 2: 4 Power Action Buttons (lock, sleep, restart, shutdown)
         pwr_row = QHBoxLayout()
@@ -2057,10 +2088,38 @@ class _AtollControlHub(QFrame):
             "QPushButton:hover { background-color: rgba(248, 113, 113, 52); border-color: #F87171; }"
         )
 
+    def set_brightness_ui(self, val: int) -> None:
+        clamped = max(0, min(100, int(val)))
+        if clamped >= 15:
+            self._saved_bright_before_min = clamped
+        self.bright_slider.blockSignals(True)
+        self.bright_slider.setValue(clamped)
+        self.bright_slider.blockSignals(False)
+        self.bright_pct_lbl.setText(f"{clamped}%")
+
+    def _toggle_min_brightness(self) -> None:
+        cur = self.bright_slider.value()
+        if cur > 0:
+            if cur >= 15:
+                self._saved_bright_before_min = cur
+            target = 0
+        else:
+            target = max(35, int(self._saved_bright_before_min or 100))
+        self.bright_slider.setValue(target)
+
+    def _on_hub_brightness_changed(self, val: int) -> None:
+        clamped = max(0, min(100, int(val)))
+        if clamped >= 15:
+            self._saved_bright_before_min = clamped
+        self.bright_pct_lbl.setText(f"{clamped}%")
+        self.brightness_changed.emit(clamped)
+
     def apply_palette(self, pal: ThemePalette) -> None:
         self._accent_hex = pal.accent
         self._icon_fg = pal.text_primary
         self._style_subpanel_buttons(is_dark=pal.is_dark, fg=pal.text_primary, accent=pal.accent)
+        if hasattr(self, "bright_btn"):
+            self.bright_btn.setIcon(get_icon("sun", size=14, color=pal.text_primary, accent="#F59E0B"))
         for key, btn in self.power_btns.items():
             if self._power_armed != key:
                 btn.setIcon(get_icon(self._power_icons[key], size=13, color=pal.text_primary, accent="#F87171" if key == "shutdown" else pal.accent))
@@ -2076,6 +2135,7 @@ class HomeTab(QWidget):
     power_requested = pyqtSignal(str)
     discord_action = pyqtSignal(str)
     dnd_requested = pyqtSignal(int)
+    brightness_changed = pyqtSignal(int)
 
     def __init__(
         self,
@@ -2309,8 +2369,10 @@ class HomeTab(QWidget):
         self.control_hub.power_requested.connect(self.power_requested.emit)
         self.control_hub.discord_action.connect(self.discord_action.emit)
         self.control_hub.dnd_requested.connect(self.dnd_requested.emit)
+        self.control_hub.brightness_changed.connect(self.brightness_changed.emit)
         if self.config_mgr is not None:
             self.control_hub.update_dnd_status(getattr(self.config_mgr.config, "dnd_until_ts", 0.0))
+            self.control_hub.set_brightness_ui(int(getattr(self.config_mgr.config, "brightness_level", 100)))
         right_col.addWidget(self.control_hub)
         right_col.addStretch(1)
 
@@ -2451,6 +2513,9 @@ class HomeTab(QWidget):
 
     def update_dnd_status(self, until_ts: float) -> None:
         self.control_hub.update_dnd_status(until_ts)
+
+    def set_brightness_ui(self, val: int) -> None:
+        self.control_hub.set_brightness_ui(val)
 
     def _on_rec_audio_changed(self) -> None:
         if self.config_mgr is None:

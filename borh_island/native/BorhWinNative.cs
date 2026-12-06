@@ -112,6 +112,9 @@ namespace BorhWinNative
                     case "brightness-get":
                         Console.WriteLine(BrightnessBridge.GetBrightness());
                         return 0;
+                    case "brightness-monitors":
+                        Console.WriteLine(BrightnessBridge.GetMonitorsJson());
+                        return 0;
                     case "brightness-set":
                         BrightnessBridge.SetBrightness(int.Parse(args[1], CultureInfo.InvariantCulture));
                         return 0;
@@ -1189,7 +1192,7 @@ namespace BorhWinNative
     }
     #endregion
 
-    #region Monitor Brightness (WMI + dxva2 fallback)
+    #region Monitor Brightness (Multi-Monitor WMI + DDC/CI + VCP 0x10)
     internal static class BrightnessBridge
     {
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -1200,11 +1203,19 @@ namespace BorhWinNative
             public string szPhysicalMonitorDescription;
         }
 
-        [DllImport("user32.dll")]
-        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetDesktopWindow();
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
         [DllImport("dxva2.dll", SetLastError = true)]
         private static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint pdwNumberOfPhysicalMonitors);
@@ -1221,61 +1232,145 @@ namespace BorhWinNative
         [DllImport("dxva2.dll", SetLastError = true)]
         private static extern bool SetMonitorBrightness(IntPtr hMonitor, uint dwNewBrightness);
 
-        private static int GetDdcBrightness()
+        [DllImport("dxva2.dll", SetLastError = true)]
+        private static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr hMonitor, byte bVCPCode, out uint pvct, out uint pdwCurrentValue, out uint pdwMaximumValue);
+
+        [DllImport("dxva2.dll", SetLastError = true)]
+        private static extern bool SetVCPFeature(IntPtr hMonitor, byte bVCPCode, uint dwNewValue);
+
+        private struct MonEntry
         {
+            public IntPtr HMon;
+            public RECT Rect;
+        }
+
+        private static List<MonEntry> EnumAllMonitors()
+        {
+            var list = new List<MonEntry>();
             try
             {
-                IntPtr hMon = MonitorFromWindow(GetDesktopWindow(), 1 /* MONITOR_DEFAULTTOPRIMARY */);
-                uint count;
-                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) || count == 0) return -1;
-                var arr = new PHYSICAL_MONITOR[count];
-                if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, arr)) return -1;
-                try
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data)
                 {
-                    uint minB, curB, maxB;
-                    if (GetMonitorBrightness(arr[0].hPhysicalMonitor, out minB, out curB, out maxB) && maxB > minB)
-                    {
-                        return (int)Math.Round((curB - minB) * 100.0 / (maxB - minB));
-                    }
+                    list.Add(new MonEntry { HMon = hMon, Rect = rc });
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return list;
+        }
+
+        private static bool TryReadPhysicalBrightness(IntPtr hPhys, out int pct)
+        {
+            pct = -1;
+            try
+            {
+                uint minB, curB, maxB;
+                if (GetMonitorBrightness(hPhys, out minB, out curB, out maxB) && maxB > minB)
+                {
+                    pct = (int)Math.Round((curB - minB) * 100.0 / (maxB - minB));
+                    return true;
                 }
-                finally
+                uint vct, vcur, vmax;
+                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x10, out vct, out vcur, out vmax) && vmax > 0)
                 {
-                    DestroyPhysicalMonitors(count, arr);
+                    pct = (int)Math.Round(vcur * 100.0 / vmax);
+                    return true;
                 }
             }
             catch { }
-            return -1;
+            return false;
         }
 
-        private static bool SetDdcBrightness(int level)
+        private static bool TryWritePhysicalBrightness(IntPtr hPhys, int level)
         {
             try
             {
-                IntPtr hMon = MonitorFromWindow(GetDesktopWindow(), 1);
-                uint count;
-                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) || count == 0) return false;
-                var arr = new PHYSICAL_MONITOR[count];
-                if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, arr)) return false;
-                try
+                uint minB, curB, maxB;
+                if (GetMonitorBrightness(hPhys, out minB, out curB, out maxB) && maxB > minB)
                 {
-                    bool any = false;
-                    for (uint i = 0; i < count; i++)
-                    {
-                        uint minB, curB, maxB;
-                        if (GetMonitorBrightness(arr[i].hPhysicalMonitor, out minB, out curB, out maxB) && maxB > minB)
-                        {
-                            uint val = (uint)Math.Round(minB + (maxB - minB) * (level / 100.0));
-                            if (SetMonitorBrightness(arr[i].hPhysicalMonitor, val)) any = true;
-                        }
-                    }
-                    return any;
+                    uint val = (uint)Math.Round(minB + (maxB - minB) * (level / 100.0));
+                    if (SetMonitorBrightness(hPhys, val)) return true;
                 }
-                finally
+                uint vct, vcur, vmax;
+                if (GetVCPFeatureAndVCPFeatureReply(hPhys, 0x10, out vct, out vcur, out vmax) && vmax > 0)
                 {
-                    DestroyPhysicalMonitors(count, arr);
+                    uint val = (uint)Math.Round(vmax * (level / 100.0));
+                    if (SetVCPFeature(hPhys, 0x10, val)) return true;
                 }
+                // Blind VCP 0x10 write attempt for monitors that block DDC read but accept write
+                return SetVCPFeature(hPhys, 0x10, (uint)level);
             }
             catch { return false; }
+        }
+
+        public static string GetMonitorsJson()
+        {
+            int wmiCur = -1;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        wmiCur = Convert.ToInt32(obj["CurrentBrightness"], CultureInfo.InvariantCulture);
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            var mons = EnumAllMonitors();
+            var sb = new StringBuilder("[");
+            for (int m = 0; m < mons.Count; m++)
+            {
+                if (m > 0) sb.Append(",");
+                RECT rc = mons[m].Rect;
+                bool hasHw = false;
+                int curVal = -1;
+                try
+                {
+                    uint count;
+                    if (GetNumberOfPhysicalMonitorsFromHMONITOR(mons[m].HMon, out count) && count > 0)
+                    {
+                        var arr = new PHYSICAL_MONITOR[count];
+                        if (GetPhysicalMonitorsFromHMONITOR(mons[m].HMon, count, arr))
+                        {
+                            try
+                            {
+                                for (uint i = 0; i < count; i++)
+                                {
+                                    int p;
+                                    if (TryReadPhysicalBrightness(arr[i].hPhysicalMonitor, out p))
+                                    {
+                                        hasHw = true;
+                                        curVal = p;
+                                        break;
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                DestroyPhysicalMonitors(count, arr);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                if (!hasHw && m == 0 && wmiCur >= 0)
+                {
+                    hasHw = true;
+                    curVal = wmiCur;
+                }
+                sb.AppendFormat(
+                    CultureInfo.InvariantCulture,
+                    "{{\"left\":{0},\"top\":{1},\"right\":{2},\"bottom\":{3},\"ddc\":{4},\"cur\":{5}}}",
+                    rc.Left, rc.Top, rc.Right, rc.Bottom,
+                    hasHw ? "true" : "false",
+                    curVal
+                );
+            }
+            sb.Append("]");
+            return sb.ToString();
         }
 
         public static int GetBrightness()
@@ -1291,7 +1386,35 @@ namespace BorhWinNative
                 }
             }
             catch { }
-            return GetDdcBrightness();
+
+            var mons = EnumAllMonitors();
+            for (int m = 0; m < mons.Count; m++)
+            {
+                try
+                {
+                    uint count;
+                    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(mons[m].HMon, out count) || count == 0) continue;
+                    var arr = new PHYSICAL_MONITOR[count];
+                    if (!GetPhysicalMonitorsFromHMONITOR(mons[m].HMon, count, arr)) continue;
+                    try
+                    {
+                        for (uint i = 0; i < count; i++)
+                        {
+                            int pct;
+                            if (TryReadPhysicalBrightness(arr[i].hPhysicalMonitor, out pct))
+                            {
+                                return Math.Max(0, Math.Min(100, pct));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        DestroyPhysicalMonitors(count, arr);
+                    }
+                }
+                catch { }
+            }
+            return -1;
         }
 
         public static void SetBrightness(int level)
@@ -1304,12 +1427,34 @@ namespace BorhWinNative
                     foreach (ManagementObject obj in searcher.Get())
                     {
                         obj.InvokeMethod("WmiSetBrightness", new object[] { (uint)1, (byte)clamped });
-                        return;
                     }
                 }
             }
             catch { }
-            SetDdcBrightness(clamped);
+
+            var mons = EnumAllMonitors();
+            for (int m = 0; m < mons.Count; m++)
+            {
+                try
+                {
+                    uint count;
+                    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(mons[m].HMon, out count) || count == 0) continue;
+                    var arr = new PHYSICAL_MONITOR[count];
+                    if (!GetPhysicalMonitorsFromHMONITOR(mons[m].HMon, count, arr)) continue;
+                    try
+                    {
+                        for (uint i = 0; i < count; i++)
+                        {
+                            TryWritePhysicalBrightness(arr[i].hPhysicalMonitor, clamped);
+                        }
+                    }
+                    finally
+                    {
+                        DestroyPhysicalMonitors(count, arr);
+                    }
+                }
+                catch { }
+            }
         }
     }
     #endregion
